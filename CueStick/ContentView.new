@@ -1,0 +1,150 @@
+//  ContentView.swift (updated with LockStateMachine)
+//  CueStick
+//
+//  Created by Kuo, Ray on 11/22/25. Updated with lock state logic.
+
+import SwiftUI
+import Combine
+
+struct ContentView: View {
+    @StateObject private var viewModel = CameraPreviewViewModel(useRealCamera: false)
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 12) {
+                Text("CueStick Ready")
+                    .font(.title)
+                    .foregroundColor(.white)
+                    .accessibilityIdentifier("statusLabel")
+                Text("Frames: \(viewModel.frameCount)")
+                    .foregroundColor(.green)
+                    .monospacedDigit()
+                Toggle(isOn: Binding<Bool>(
+                    get: { viewModel.useRealCamera },
+                    set: { newValue in viewModel.useRealCamera = newValue }
+                )) {
+                    Text(viewModel.useRealCamera ? "Real Camera" : "Mock Camera")
+                        .foregroundColor(.white)
+                }
+                .toggleStyle(SwitchToggleStyle(tint: .blue))
+                .frame(maxWidth: 180)
+                .onChange(of: viewModel.useRealCamera) { _ in
+                    viewModel.switchCameraMode()
+                }
+                Toggle(isOn: Binding<Bool>(
+                    get: { viewModel.useYoloInference },
+                    set: { newValue in viewModel.useYoloInference = newValue }
+                )) {
+                    Text(viewModel.useYoloInference ? "YOLO" : "Mock Inference")
+                        .foregroundColor(.white)
+                }
+                .toggleStyle(SwitchToggleStyle(tint: .purple))
+                .frame(maxWidth: 180)
+                .onChange(of: viewModel.useYoloInference) { _ in
+                    viewModel.switchInferenceMode()
+                }
+                if let d = viewModel.latestDetection {
+                    VStack(spacing: 2) {
+                        Text(String(format: "Raw: %.3f, %.3f | conf: %.2f | ms: %.1f", d.centerNormalized.x, d.centerNormalized.y, d.confidence, d.inferenceMs))
+                            .font(.caption2)
+                            .foregroundColor(.yellow)
+                            .multilineTextAlignment(.center)
+                        if let sm = d.smoothedCenterNormalized {
+                            Text(String(format: "Smoothed: %.3f, %.3f", sm.x, sm.y))
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                                .multilineTextAlignment(.center)
+                        }
+                        Text(viewModel.lockStateDescription)
+                            .font(.caption2)
+                            .foregroundColor(.cyan)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 8)
+                } else {
+                    Text("No detection")
+                        .font(.caption2)
+                        .foregroundColor(.gray)
+                }
+            }
+        }
+    }
+}
+
+#Preview { ContentView() }
+
+// MARK: - ViewModel
+final class CameraPreviewViewModel: ObservableObject, CameraServiceDelegate {
+    @Published var frameCount: Int = 0
+    @Published var latestDetection: DetectionOverlay?
+    @Published var useRealCamera: Bool
+    @Published var useYoloInference: Bool
+    private var cameraService: CameraService
+    private var inferenceService: ModelInferenceService
+    private let emaFilter = EMAFilter(alpha: Constants.emaAlpha)
+    private let lockMachine = LockStateMachine()
+    private let heuristics = HeuristicFilters()
+
+    var lockStateDescription: String {
+        switch lockMachine.state {
+        case .detecting: return "State: Detecting"
+        case .locking(let progress, let target): return "State: Locking (\(progress)/\(target))"
+        case .locked: return "State: Locked"
+        }
+    }
+
+    init(useRealCamera: Bool, useYoloInference: Bool = false) {
+        self.useRealCamera = useRealCamera
+        self.useYoloInference = useYoloInference
+        self.cameraService = useRealCamera ? RealCameraService() : MockCameraService()
+        if useYoloInference, let yolo = YoloSportsBallInferenceService() { self.inferenceService = yolo } else { self.inferenceService = MockModelInferenceService() }
+        self.cameraService.delegate = self
+        self.cameraService.start()
+    }
+
+    func cameraService(_ service: CameraService, didOutput frame: FrameContext) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.frameCount += 1
+            if let result = self.inferenceService.infer(frame: frame) {
+                let center = CGPoint(x: result.bbox.midX, y: result.bbox.midY)
+                let smoothed = self.emaFilter.update(with: center)
+                let heuristicsEval = self.heuristics.evaluate(frame: frame, detection: result, circle: nil)
+                self.lockMachine.update(smoothedCenter: smoothed, heuristicsPass: heuristicsEval.overallPass)
+                self.latestDetection = DetectionOverlay(centerNormalized: center,
+                                                        smoothedCenterNormalized: smoothed,
+                                                        confidence: result.confidence,
+                                                        inferenceMs: result.inferenceMs,
+                                                        bbox: result.bbox,
+                                                        lockState: self.lockMachine.state)
+            }
+        }
+    }
+
+    func switchCameraMode() {
+        cameraService.stop()
+        frameCount = 0
+        latestDetection = nil
+        emaFilter.reset()
+        lockMachine.reset()
+        cameraService = useRealCamera ? RealCameraService() : MockCameraService()
+        cameraService.delegate = self
+        cameraService.start()
+    }
+
+    func switchInferenceMode() {
+        latestDetection = nil
+        emaFilter.reset()
+        lockMachine.reset()
+        if useYoloInference, let yolo = YoloSportsBallInferenceService() { inferenceService = yolo } else { inferenceService = MockModelInferenceService() }
+    }
+}
+
+struct DetectionOverlay {
+    let centerNormalized: CGPoint
+    let smoothedCenterNormalized: CGPoint?
+    let confidence: Double
+    let inferenceMs: Double
+    let bbox: CGRect
+    let lockState: LockState
+}
